@@ -23,8 +23,12 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 	// Only Bybit and BingX are used for real data (KuCoin/Hyperliquid are blocked on this network)
 	bybitClient := bybit.NewBybitWS(cfg.Bybit.Testnet)
 
+	// Create a context with timeout for initial connection (10 seconds)
+	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
 	log.Println("[DEBUG] Connecting to Bybit...")
-	if err := bybitClient.Connect(ctx); err != nil {
+	if err := bybitClient.Connect(connectCtx); err != nil {
 		log.Printf("[ERROR] Failed to connect to Bybit: %v\n", err)
 		log.Println("[INFO] Running in DEMO mode with sample arbitrage data...")
 		runDemoMode(ctx, ad, coins)
@@ -36,7 +40,9 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 	bingxClient := bingx.NewBingXWS()
 	bingxAvailable := true
 	log.Println("[DEBUG] Connecting to BingX...")
-	if err := bingxClient.Connect(ctx); err != nil {
+	connectCtxBingX, cancelBingX := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelBingX()
+	if err := bingxClient.Connect(connectCtxBingX); err != nil {
 		log.Printf("[ERROR] Failed to connect to BingX: %v\n", err)
 		bingxAvailable = false
 	} else {
@@ -64,6 +70,24 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 	}
 
 	stablecoinMonitor := strategy.NewStablecoinMonitor(stablecoinSymbols, 0.002) // notify on 0.2%+ deviations
+
+	// Initialize meme coin / new listings volatility-based arbitrage (DRY-RUN MODE)
+	// This strategy targets high-volatility assets (meme coins, newly listed tokens)
+	// and trades on larger divergences (1-2% vs 0.5% for regular arbs)
+	memeCoins := []string{"SHIB", "DOGE", "FLOKI", "PEPE", "WIF", "MEME", "BONK"}
+	memeCfg := strategy.MemeVolatilityConfig{
+		EntryThreshold:        0.01,  // 1% divergence to open
+		ExitThreshold:         0.001, // 0.1% convergence to close
+		MaxPositions:          3,     // max 3 concurrent meme positions
+		NotionalPerSideUSDT:   250,   // smaller positions due to higher volatility
+		MaxAdds:               2,     // more conservative averaging
+		MaxVolatilityHoldTime: 10 * time.Minute, // force-close after 10 minutes
+		StopLossPercent:       3.0,   // 3% stop-loss
+		Symbols:               memeCoins,
+	}
+	// ALWAYS dry-run mode for meme coins (no real orders)
+	memeVolatilityEngine := strategy.NewMemeVolatilityEngine(memeCfg, nil)
+	log.Printf("[INFO] Meme coin volatility engine ready (DRY-RUN): symbols=%v, entryThreshold=1%%, maxHold=10min", memeCoins)
 
 	// Wait for order books to be populated
 	log.Println("[DEBUG] Waiting for order book updates...")
@@ -209,6 +233,122 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 						for sym, pos := range positions {
 							currentSpread := (pos.EntryShortPx - pos.EntryLongPx) / pos.EntryLongPx * 100
 							log.Printf("  %s: %.4f units, entry spread=%.4f%%, current spread est=%.4f%%", sym, pos.Qty, pos.EntryDeviation*100, currentSpread)
+						}
+					}
+				}
+
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Run meme coin volatility monitoring in parallel (DRY-RUN MODE)
+	go func() {
+		ticker := time.NewTicker(800 * time.Millisecond) // Check meme opportunities every 800ms
+		defer ticker.Stop()
+
+		// Track price history for volatility calculation
+		priceHistoryBybitByMeme := make(map[string][]float64)
+		priceHistoryBingxByMeme := make(map[string][]float64)
+
+		for {
+			select {
+			case <-ticker.C:
+				// Collect latest prices for meme coins from both exchanges
+				for _, mc := range memeCoins {
+					bybitBook, err := bybitClient.GetOrderBook(mc)
+					if err == nil && len(bybitBook.Bids) > 0 && len(bybitBook.Asks) > 0 {
+						bybitMid := (bybitBook.Bids[0].Price + bybitBook.Asks[0].Price) / 2
+						memeVolatilityEngine.UpdatePriceHistory(mc, "Bybit", bybitMid)
+
+						// Track history for charting
+						priceHistoryBybitByMeme[mc] = append(priceHistoryBybitByMeme[mc], bybitMid)
+						if len(priceHistoryBybitByMeme[mc]) > 50 {
+							priceHistoryBybitByMeme[mc] = priceHistoryBybitByMeme[mc][1:]
+						}
+					}
+
+					if bingxAvailable {
+						bingxBook, err := bingxClient.GetOrderBook(mc)
+						if err == nil && len(bingxBook.Bids) > 0 && len(bingxBook.Asks) > 0 {
+							bingxMid := (bingxBook.Bids[0].Price + bingxBook.Asks[0].Price) / 2
+							memeVolatilityEngine.UpdatePriceHistory(mc, "BingX", bingxMid)
+
+							// Track history
+							priceHistoryBingxByMeme[mc] = append(priceHistoryBingxByMeme[mc], bingxMid)
+							if len(priceHistoryBingxByMeme[mc]) > 50 {
+								priceHistoryBingxByMeme[mc] = priceHistoryBingxByMeme[mc][1:]
+							}
+
+							// Calculate current divergence for meme coin
+							divergence := (bingxMid - bybitMid) / bybitMid
+							memeVolatilityEngine.RecordDivergence(mc, divergence)
+						}
+					}
+				}
+
+				// Scan for meme volatility opportunities
+				if bingxAvailable {
+					for _, mc := range memeCoins {
+						bybitBook, err := bybitClient.GetOrderBook(mc)
+						if err != nil || len(bybitBook.Bids) == 0 || len(bybitBook.Asks) == 0 {
+							continue
+						}
+
+						bingxBook, err := bingxClient.GetOrderBook(mc)
+						if err != nil || len(bingxBook.Bids) == 0 || len(bingxBook.Asks) == 0 {
+							continue
+						}
+
+						bybitMid := (bybitBook.Bids[0].Price + bybitBook.Asks[0].Price) / 2
+						bingxMid := (bingxBook.Bids[0].Price + bingxBook.Asks[0].Price) / 2
+
+						var cheapExch, expensiveExch string
+						var cheapPx, expensivePx float64
+						if bybitMid < bingxMid {
+							cheapExch, expensiveExch = "Bybit", "BingX"
+							cheapPx, expensivePx = bybitMid, bingxMid
+						} else {
+							cheapExch, expensiveExch = "BingX", "Bybit"
+							cheapPx, expensivePx = bingxMid, bybitMid
+						}
+
+						divergence := (expensivePx - cheapPx) / cheapPx
+
+						// Check volatility
+						vol, isVolatile := memeVolatilityEngine.IsHighVolatility(mc)
+
+						// Try to open new position if conditions are met
+						existingPos := memeVolatilityEngine.GetPositions()[mc]
+						if existingPos == nil && isVolatile && memeVolatilityEngine.ShouldOpenMemePosition(divergence, vol) {
+							log.Printf("[MEME-VOL] Opportunity: %s at %.2f%% divergence (volatility=%.2f%%)", mc, divergence*100, vol*100)
+							if _, err := memeVolatilityEngine.OpenPosition(mc, cheapExch, expensiveExch, cheapPx, expensivePx, vol); err != nil {
+								log.Printf("[DEBUG] Meme %s: dry-run, would simulate trade (or failed: %v)", mc, err)
+							}
+						} else if existingPos != nil {
+							// Monitor existing position for exit conditions
+							currentSpread := (expensivePx - cheapPx) / cheapPx
+							reason := memeVolatilityEngine.ShouldCloseMemePosition(mc, currentSpread, existingPos)
+							if reason != "" {
+								log.Printf("[MEME-VOL] Closing %s: %s (spread=%.2f%%)", mc, reason, currentSpread*100)
+								if err := memeVolatilityEngine.ClosePosition(mc, cheapPx, expensivePx, reason); err != nil {
+									log.Printf("[ERROR] Failed to close meme %s: %v", mc, err)
+								}
+							}
+						}
+					}
+				}
+
+				// Log meme position status every 10 seconds
+				if time.Now().Unix()%10 == 0 {
+					positions := memeVolatilityEngine.GetPositions()
+					if len(positions) > 0 {
+						log.Printf("[MEME-VOL] DRY-RUN: Active positions: %d, Simulated PnL: %.2f USDT, Closed Trades: %d",
+							len(positions), memeVolatilityEngine.GetTotalRealizedPnL(), memeVolatilityEngine.GetClosedTradeCount())
+						for sym, pos := range positions {
+							holdTime := time.Since(pos.EntryTime)
+							log.Printf("  %s: %.6f units, entry spread=%.2f%%, hold time=%.0fs", sym, pos.Qty, pos.EntrySpread*100, holdTime.Seconds())
 						}
 					}
 				}
