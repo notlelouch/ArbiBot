@@ -43,6 +43,28 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 		log.Println("[DEBUG] Successfully connected to BingX")
 	}
 
+	// Initialize stablecoin peg arbitrage engine and monitor
+	stablecoinSymbols := []string{"USDC", "USDT", "BUSD"}
+	stablecoinCfg := strategy.StablecoinConfig{
+		EntryThreshold:      0.003,  // 0.3% deviation required to enter
+		ExitThreshold:       0.0005, // 0.05% convergence to exit (capture tiny tightening)
+		MaxPositions:        5,      // up to 5 concurrent stablecoin pairs
+		NotionalPerSideUSDT: 1000,   // $1000 per leg (tighter spreads = smaller positions)
+		MaxAdds:             3,      // max 3 averages-in
+		Symbols:             stablecoinSymbols,
+	}
+	var stablecoinEngine *strategy.StablecoinEngine
+	if cfg.EnableLiveTrading && cfg.HasBybitCredentials() && cfg.HasBingXCredentials() {
+		liveTrader := trader.NewLiveTrader(cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Bybit.Testnet, cfg.BingX.APIKey, cfg.BingX.APISecret, 1)
+		stablecoinEngine = strategy.NewStablecoinEngine(stablecoinCfg, liveTrader)
+		log.Printf("[INFO] Stablecoin peg-arb engine ready: symbols=%v, entryThreshold=0.3%%, exitThreshold=0.05%%", stablecoinSymbols)
+	} else {
+		stablecoinEngine = strategy.NewStablecoinEngine(stablecoinCfg, nil)
+		log.Printf("[INFO] Stablecoin peg-arb engine ready (dry-run): symbols=%v", stablecoinSymbols)
+	}
+
+	stablecoinMonitor := strategy.NewStablecoinMonitor(stablecoinSymbols, 0.002) // notify on 0.2%+ deviations
+
 	// Wait for order books to be populated
 	log.Println("[DEBUG] Waiting for order book updates...")
 	time.Sleep(2000 * time.Millisecond)
@@ -127,6 +149,75 @@ func runArbitrageMonitoring(ctx context.Context, ad *ui.ArbitrageDashboard, coin
 			}
 		}(coin)
 	}
+
+	// Run stablecoin peg-arbitrage monitoring in parallel
+	go func() {
+		ticker := time.NewTicker(1000 * time.Millisecond) // Check stablecoin opportunities every second
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				// Collect latest prices for stablecoins from both exchanges
+				for _, sc := range stablecoinSymbols {
+					bybitBook, err := bybitClient.GetOrderBook(sc)
+					if err == nil && len(bybitBook.Bids) > 0 && len(bybitBook.Asks) > 0 {
+						bybitMid := (bybitBook.Bids[0].Price + bybitBook.Asks[0].Price) / 2
+						stablecoinMonitor.UpdatePrice(sc, "Bybit", bybitMid)
+					}
+
+					if bingxAvailable {
+						bingxBook, err := bingxClient.GetOrderBook(sc)
+						if err == nil && len(bingxBook.Bids) > 0 && len(bingxBook.Asks) > 0 {
+							bingxMid := (bingxBook.Bids[0].Price + bingxBook.Asks[0].Price) / 2
+							stablecoinMonitor.UpdatePrice(sc, "BingX", bingxMid)
+						}
+					}
+				}
+
+				// Scan for stablecoin peg deviation opportunities
+				if bingxAvailable {
+					opportunities := stablecoinMonitor.ScanForOpportunities([]string{"Bybit", "BingX"}, stablecoinCfg.EntryThreshold)
+
+					for _, opp := range opportunities {
+						// Check if we already have a position in this symbol
+						existingPos := stablecoinEngine.GetPositions()[opp.Symbol]
+						if existingPos != nil {
+							// Monitor existing position for convergence
+							currentDeviation := stablecoinEngine.EvaluatePegDeviation(opp.CheapPrice, opp.ExpensivePrice)
+							if stablecoinEngine.ShouldCloseStablecoinPosition(currentDeviation) {
+								log.Printf("[STABLECOIN] Closing %s position: deviation has converged to %.4f%%", opp.Symbol, currentDeviation*100)
+								if err := stablecoinEngine.ClosePosition(opp.Symbol, opp.CheapPrice, opp.ExpensivePrice); err != nil {
+									log.Printf("[ERROR] Failed to close stablecoin %s: %v", opp.Symbol, err)
+								}
+							}
+						} else {
+							// No existing position: consider opening if opportunity is large enough
+							log.Printf("[STABLECOIN] Opportunity detected: %s at %.4f%% deviation", opp.Symbol, opp.DeviationPct*100)
+							if _, err := stablecoinEngine.OpenPosition(opp.Symbol, opp.CheapExch, opp.ExpensiveExch, opp.CheapPrice, opp.ExpensivePrice); err != nil {
+								log.Printf("[WARNING] Failed to open stablecoin %s position: %v", opp.Symbol, err)
+							}
+						}
+					}
+				}
+
+				// Log stablecoin position status every 5 seconds
+				if time.Now().Unix()%5 == 0 {
+					positions := stablecoinEngine.GetPositions()
+					if len(positions) > 0 {
+						log.Printf("[STABLECOIN] Active positions: %d, Realized PnL: %.2f USDT", len(positions), stablecoinEngine.GetTotalRealizedPnL())
+						for sym, pos := range positions {
+							currentSpread := (pos.EntryShortPx - pos.EntryLongPx) / pos.EntryLongPx * 100
+							log.Printf("  %s: %.4f units, entry spread=%.4f%%, current spread est=%.4f%%", sym, pos.Qty, pos.EntryDeviation*100, currentSpread)
+						}
+					}
+				}
+
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
 	wg.Wait()
 }
@@ -417,7 +508,7 @@ func main() {
 	// 0.5% divergence, 10x leverage on both exchanges. Exit books the FULL
 	// (100%) available profit: the position only closes once the spread
 	// fully converges - either the cheap/expensive exchanges flip (crossed
-	// zero) or divergence stalls at the 0.02% near-zero floor - so the close
+	// zero) or divergence stalls at the 4% near-zero floor - so the close
 	// decision fires before the spread can swing back against the position.
 	// Sizing is 10% of the fetched real account capital per leg (notional
 	// exposure; leverage only affects margin required, not position size).
@@ -443,11 +534,11 @@ func main() {
 
 	var engine *strategy.Engine
 	if liveTrader != nil {
-		engine = strategy.NewEngine(3, 0.5, 0.02, baseCapital, 0.10, leverage, maxAdds, liveTrader)
-		log.Printf("[INFO] LIVE strategy engine ready: baseCapital=$%.2f perTrade=$%.2f maxPositions=3 leverage=%dx maxAdds=%d (no stop-loss)", baseCapital, baseCapital*0.10, leverage, maxAdds)
+		engine = strategy.NewEngine(3, 0.5, 0.04, baseCapital, 0.10, leverage, maxAdds, liveTrader)
+		log.Printf("[INFO] LIVE strategy engine ready: baseCapital=$%.2f perTrade=$%.2f maxPositions=3 leverage=%dx maxAdds=%d (no stop-loss) minSpreadThreshold=4%%", baseCapital, baseCapital*0.10, leverage, maxAdds)
 		reconcileExistingPositions(cfg, engine)
 	} else {
-		engine = strategy.NewEngine(3, 0.5, 0.02, baseCapital, 0.10, leverage, maxAdds, nil)
+		engine = strategy.NewEngine(3, 0.5, 0.04, baseCapital, 0.10, leverage, maxAdds, nil)
 		log.Printf("[INFO] Dry-run strategy engine ready: baseCapital=$%.2f perTrade=$%.2f maxPositions=3 leverage=%dx maxAdds=%d (no stop-loss)", baseCapital, baseCapital*0.10, leverage, maxAdds)
 	}
 
