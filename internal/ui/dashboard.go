@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -15,7 +16,6 @@ import (
 	"github.com/mum4k/termdash/terminal/tcell"
 	"github.com/mum4k/termdash/terminal/terminalapi"
 	"github.com/mum4k/termdash/widgets/barchart"
-	"github.com/mum4k/termdash/widgets/button"
 	"github.com/mum4k/termdash/widgets/linechart"
 	"github.com/mum4k/termdash/widgets/text"
 )
@@ -23,6 +23,7 @@ import (
 const (
 	redrawInterval = 250 * time.Millisecond
 	maxHistorySize = 50
+	topN           = 5
 )
 
 type CoinData struct {
@@ -36,30 +37,22 @@ type CoinData struct {
 	Spread       float64
 }
 
-// chartMode represents the current view mode of the line chart
-type chartMode int
-
-const (
-	modeAll chartMode = iota
-	modeSingle
-)
-
 type ArbitrageDashboard struct {
-	coinWidgets    map[string]*text.Text
+	slotWidgets    [topN]*text.Text
 	barChart       *barchart.BarChart
 	lineChart      *linechart.LineChart
-	lineChartBtn   map[string]*button.Button
 	updateChan     chan CoinData
 	closeChan      chan struct{}
 	spreadsHistory map[string][]float64
 	profits        map[string]float64
 	coins          []string
 	chartColors    []cell.Color
-	selectedCoin   string
-	mode           chartMode
 	mu             sync.RWMutex
 }
 
+// NewArbitrageDashboard accepts the full universe of monitored symbols (e.g.
+// every futures pair common to both exchanges). Only the top-N opportunities
+// by absolute profit are shown in the fixed panels at any given time.
 func NewArbitrageDashboard(coins []string) *ArbitrageDashboard {
 	return &ArbitrageDashboard{
 		coins: coins,
@@ -70,31 +63,27 @@ func NewArbitrageDashboard(coins []string) *ArbitrageDashboard {
 			cell.ColorMagenta,
 			cell.ColorYellow,
 		},
-		coinWidgets:    make(map[string]*text.Text),
-		lineChartBtn:   make(map[string]*button.Button),
 		updateChan:     make(chan CoinData, 100),
 		closeChan:      make(chan struct{}),
 		spreadsHistory: make(map[string][]float64),
 		profits:        make(map[string]float64),
-		mode:           modeAll,
 	}
 }
 
 func (ad *ArbitrageDashboard) InitWidgets() error {
-	// Initialize coin widgets
-	for _, coin := range ad.coins {
+	// Initialize the 5 fixed rank-slot widgets (symbol occupying each slot changes over time)
+	for i := range ad.slotWidgets {
 		widget, err := text.New(text.RollContent(), text.WrapAtWords())
 		if err != nil {
-			return fmt.Errorf("failed to create text widget for %s: %v", coin, err)
+			return fmt.Errorf("failed to create text widget for slot %d: %v", i, err)
 		}
-		ad.coinWidgets[coin] = widget
+		ad.slotWidgets[i] = widget
 	}
 
 	// Initialize bar chart
 	barChart, err := barchart.New(
 		barchart.BarColors(ad.chartColors),
 		barchart.ShowValues(),
-		barchart.Labels(ad.coins),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create bar chart: %v", err)
@@ -112,77 +101,36 @@ func (ad *ArbitrageDashboard) InitWidgets() error {
 	}
 	ad.lineChart = lineChart
 
-	// Initialize chart control buttons
-	if err := ad.initLineChartButtons(); err != nil {
-		return fmt.Errorf("failed to create line chart buttons: %v", err)
-	}
-
 	return nil
 }
 
-func (ad *ArbitrageDashboard) initLineChartButtons() error {
-	// "All Coins" button
-	allButton, err := button.New("All Coins", func() error {
-		ad.mu.Lock()
-		ad.mode = modeAll
-		ad.mu.Unlock()
-		return nil
-	},
-		button.WidthFor("All Coins"),
-		button.Height(1),
-		button.FillColor(cell.ColorNumber(220)),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create All button: %v", err)
+// topSymbols returns up to topN symbols ranked by absolute profit, descending.
+// Caller must hold ad.mu.
+func (ad *ArbitrageDashboard) topSymbols() []string {
+	type ranked struct {
+		symbol string
+		absPL  float64
 	}
-	ad.lineChartBtn["All"] = allButton
-
-	// Individual coin buttons
-	for _, coin := range ad.coins {
-		coinCopy := coin
-		btn, err := button.New(coinCopy, func() error {
-			ad.mu.Lock()
-			ad.mode = modeSingle
-			ad.selectedCoin = coinCopy
-			ad.mu.Unlock()
-			return nil
-		},
-			button.WidthFor(coinCopy),
-			button.Height(1),
-			button.FillColor(cell.ColorNumber(196)),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create button for %s: %v", coin, err)
-		}
-		ad.lineChartBtn[coinCopy] = btn
+	ranks := make([]ranked, 0, len(ad.profits))
+	for symbol, profit := range ad.profits {
+		ranks = append(ranks, ranked{symbol: symbol, absPL: math.Abs(profit)})
 	}
+	sort.Slice(ranks, func(i, j int) bool { return ranks[i].absPL > ranks[j].absPL })
 
-	return nil
+	n := topN
+	if len(ranks) < n {
+		n = len(ranks)
+	}
+	symbols := make([]string, n)
+	for i := 0; i < n; i++ {
+		symbols[i] = ranks[i].symbol
+	}
+	return symbols
 }
 
 func (ad *ArbitrageDashboard) processCoinUpdate(coinData CoinData) {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
-
-	// Update coin widget
-	widget, exists := ad.coinWidgets[coinData.Symbol]
-	if exists {
-		widget.Reset()
-		widget.Write(fmt.Sprintf(`
-Buy Exchange: %s
-Buy Price:    $%.7f
-Sell Exchange: %s
-Sell Price:    $%.7f
-Profit:        %.7f%%
-Spread:        %.7f%%
-Time:          %s
-`,
-			coinData.BuyExchange, coinData.BuyPrice,
-			coinData.SellExchange, coinData.SellPrice,
-			coinData.Profit, coinData.Spread,
-			coinData.Timestamp.Format("15:04:05"),
-		))
-	}
 
 	// Update profits
 	ad.profits[coinData.Symbol] = coinData.Profit
@@ -193,49 +141,66 @@ Time:          %s
 	}
 	ad.spreadsHistory[coinData.Symbol] = append(ad.spreadsHistory[coinData.Symbol], coinData.Spread)
 
-	// Update bar chart
-	barData := make([]int, len(ad.coins))
-	for i, coin := range ad.coins {
-		barData[i] = int(math.Abs(ad.profits[coin]) * 20000)
-	}
-	ad.barChart.Values(barData, 1000)
-
-	// Update line chart
-	ad.updateLineChart()
+	// Re-rank and refresh the top-N slots, bar chart, and line chart every update
+	// since the coin currently holding a slot can change as spreads move.
+	top := ad.topSymbols()
+	ad.refreshSlots(top)
+	ad.refreshBarChart(top)
+	ad.refreshLineChart(top)
 }
 
-func (ad *ArbitrageDashboard) updateLineChart() {
-	// Clear existing series
-	ad.lineChart.Series("", []float64{}, linechart.SeriesCellOpts(cell.FgColor(cell.ColorDefault)))
+// refreshSlots writes the current top-N coin data into the fixed rank widgets.
+// Caller must hold ad.mu.
+func (ad *ArbitrageDashboard) refreshSlots(top []string) {
+	for i, widget := range ad.slotWidgets {
+		widget.Reset()
+		if i >= len(top) {
+			continue
+		}
+		symbol := top[i]
+		widget.Write(fmt.Sprintf(`%s
+P/L: %.4f%%  Spr: %.4f%%`,
+			symbol, ad.profits[symbol], lastOrZero(ad.spreadsHistory[symbol]),
+		))
+	}
+}
 
-	// Optionally clear again with empty series for each coin to ensure full cleanup
-	for _, coin := range ad.coins {
-		ad.lineChart.Series(coin, []float64{}, linechart.SeriesCellOpts(cell.FgColor(cell.ColorDefault)))
+func lastOrZero(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	return vals[len(vals)-1]
+}
+
+// refreshBarChart updates the bar chart to show the top-N symbols and labels.
+// Caller must hold ad.mu.
+func (ad *ArbitrageDashboard) refreshBarChart(top []string) {
+	barData := make([]int, len(top))
+	maxVal := 1
+	for i, symbol := range top {
+		barData[i] = int(math.Abs(ad.profits[symbol]) * 20000)
+		if barData[i] > maxVal {
+			maxVal = barData[i]
+		}
+	}
+	// max must be >= the largest bar value, otherwise Values() rejects the
+	// update and the chart silently stops rendering.
+	ad.barChart.Values(barData, maxVal, barchart.Labels(top))
+}
+
+// refreshLineChart updates the spread-history series for the top-N symbols.
+// Caller must hold ad.mu.
+func (ad *ArbitrageDashboard) refreshLineChart(top []string) {
+	// Clear previously plotted series that may have dropped out of the top-N.
+	for _, symbol := range ad.coins {
+		ad.lineChart.Series(symbol, []float64{}, linechart.SeriesCellOpts(cell.FgColor(cell.ColorDefault)))
 	}
 
-	switch ad.mode {
-	case modeAll:
-		for i, coin := range ad.coins {
-			if spreads, ok := ad.spreadsHistory[coin]; ok && len(spreads) > 0 {
-				ad.lineChart.Series(coin,
-					spreads,
-					linechart.SeriesCellOpts(cell.FgColor(ad.chartColors[i%len(ad.chartColors)])),
-				)
-			}
-		}
-	case modeSingle:
-		if spreads, ok := ad.spreadsHistory[ad.selectedCoin]; ok && len(spreads) > 0 {
-			colorIdx := 0
-			for i, coin := range ad.coins {
-				if coin == ad.selectedCoin {
-					colorIdx = i
-					break
-				}
-			}
-			ad.lineChart.Series(
-				ad.selectedCoin,
+	for i, symbol := range top {
+		if spreads, ok := ad.spreadsHistory[symbol]; ok && len(spreads) > 0 {
+			ad.lineChart.Series(symbol,
 				spreads,
-				linechart.SeriesCellOpts(cell.FgColor(ad.chartColors[colorIdx%len(ad.chartColors)])),
+				linechart.SeriesCellOpts(cell.FgColor(ad.chartColors[i%len(ad.chartColors)])),
 			)
 		}
 	}
@@ -244,45 +209,21 @@ func (ad *ArbitrageDashboard) updateLineChart() {
 func CreateGridLayout(ad *ArbitrageDashboard) ([]container.Option, error) {
 	builder := grid.New()
 
-	// Create button elements for line chart
-	var buttonElements []grid.Element
-	buttonElements = append(buttonElements,
-		grid.ColWidthPerc(20,
-			grid.Widget(ad.lineChartBtn["All"],
-				container.Border(linestyle.Light),
-			),
-		),
-	)
-	for _, coin := range ad.coins {
-		buttonElements = append(buttonElements,
-			grid.ColWidthPerc(16,
-				grid.Widget(ad.lineChartBtn[coin],
-					container.Border(linestyle.Light),
-				),
-			),
-		)
-	}
-
 	builder.Add(
-		grid.RowHeightPerc(25,
-			createCoinWidgetsRow(ad.coinWidgets, ad.coins)...,
+		grid.RowHeightPerc(35,
+			createRankWidgetsRow(ad.slotWidgets)...,
 		),
 		grid.RowHeightPerc(65,
 			grid.ColWidthPerc(50,
 				grid.Widget(ad.barChart,
 					container.Border(linestyle.Light),
-					container.BorderTitle(" Arbitrage Profits "),
+					container.BorderTitle(" Top Arbitrage Profits "),
 				),
 			),
 			grid.ColWidthPerc(50,
-				grid.RowHeightPerc(15,
-					buttonElements...,
-				),
-				grid.RowHeightPerc(85,
-					grid.Widget(ad.lineChart,
-						container.Border(linestyle.Light),
-						container.BorderTitle(" Arbitrage Spread History "),
-					),
+				grid.Widget(ad.lineChart,
+					container.Border(linestyle.Light),
+					container.BorderTitle(" Top Arbitrage Spread History "),
 				),
 			),
 		),
@@ -295,14 +236,14 @@ func CreateGridLayout(ad *ArbitrageDashboard) ([]container.Option, error) {
 	return gridOpts, nil
 }
 
-func createCoinWidgetsRow(coinWidgets map[string]*text.Text, coins []string) []grid.Element {
+func createRankWidgetsRow(slotWidgets [topN]*text.Text) []grid.Element {
 	var elements []grid.Element
-	for _, coin := range coins {
+	for i, widget := range slotWidgets {
 		elements = append(elements,
 			grid.ColWidthPerc(20,
-				grid.Widget(coinWidgets[coin],
+				grid.Widget(widget,
 					container.Border(linestyle.Light),
-					container.BorderTitle(fmt.Sprintf(" %s Arbitrage ", coin)),
+					container.BorderTitle(fmt.Sprintf(" Rank #%d ", i+1)),
 				),
 			),
 		)
